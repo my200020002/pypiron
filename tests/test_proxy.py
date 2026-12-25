@@ -1025,3 +1025,119 @@ def test_no_package_scope_still_starts_open(proxy_pair, tmp_path):
     _upload(upstream, wheel, "openscope")
     data = get_index_json(proxy["simple"], "openscope")
     assert [f["filename"] for f in data["files"]] == [wheel.name]
+
+
+# The CN mirrors (bfsu / TUNA / aliyun) name their simple root in full — the
+# upstream URL itself ends in /simple — and their PEP 691 pages link artifacts
+# with RELATIVE ../../packages/... URLs. pypiron used to resolve those against a
+# base with /simple/ appended a second time, so every file fetch went to
+# .../simple/packages/... and upstream answered 404.
+_MIRROR_PREFIX = "/pypi/web/simple/"
+_FILES_PREFIX = "/pypi/web/packages/"
+_PAST = "2020-01-01T00:00:00Z"
+
+
+class _MirrorStyleHandler(http.server.BaseHTTPRequestHandler):
+    """A CN-mirror-shaped upstream: simple root at a nonstandard path, file
+    links relative, artifacts under a sibling /packages/ tree."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):  # noqa: D102 - silence stderr spam
+        pass
+
+    def do_GET(self):  # noqa: N802 - name fixed by BaseHTTPRequestHandler
+        path = self.path.split("?", 1)[0]
+        registry = self.server.registry  # type: ignore[attr-defined]
+        # The pre-fix bug resolved ../../packages/... one level too deep; count
+        # those probes so the test can prove they no longer happen.
+        if path.startswith("/pypi/web/simple/packages/"):
+            self.server.wrong_base_hits += 1  # type: ignore[attr-defined]
+        if path.startswith(_MIRROR_PREFIX) and path.endswith("/"):
+            pkg = path[len(_MIRROR_PREFIX) : -1]
+            info = registry.get(pkg)
+            if info is None:
+                self.send_error(404)
+                return
+            body = json.dumps(
+                {
+                    "meta": {"api-version": "1.0"},
+                    "name": pkg,
+                    "files": [
+                        {
+                            "filename": info["filename"],
+                            "url": f"../../packages/{pkg}/{info['filename']}",
+                            "hashes": {"sha256": info["sha256"]},
+                            "size": info["size"],
+                            "upload-time": _PAST,
+                        }
+                    ],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", ACCEPT_PEP691)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith(_FILES_PREFIX):
+            pkg, _, filename = path[len(_FILES_PREFIX) :].partition("/")
+            info = registry.get(pkg)
+            if info is None or filename != info["filename"]:
+                self.send_error(404)
+                return
+            body = info["bytes"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_error(404)
+
+
+def test_simple_ending_upstream_with_relative_links_serves_files(
+    tmp_path_factory, pypiron_bin, tmp_path
+):
+    """--proxy-upstream that already ends in its /simple segment (the CN
+    mirrors) must have its relative ../../packages/... links resolved against
+    that same listing URL, not one with /simple/ doubled in."""
+    port = find_free_port()
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), _MirrorStyleHandler)
+    httpd.registry = {}  # type: ignore[attr-defined]
+    httpd.wrong_base_hits = 0  # type: ignore[attr-defined]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    gen = _start_disk_server(
+        tmp_path_factory,
+        pypiron_bin,
+        extra_args=[
+            # Loopback fake upstream on plain http; see conftest.
+            "--proxy-upstream",
+            f"http://127.0.0.1:{port}{_MIRROR_PREFIX}",
+            "--allow-insecure-upstream",
+            "--exclude-newer",
+            "",
+        ],
+    )
+    proxy = next(gen)
+    try:
+        wheel = make_wheel("mirrorstyle", "1.0", tmp_path)
+        data = wheel.read_bytes()
+        httpd.registry["mirrorstyle"] = {  # type: ignore[attr-defined]
+            "filename": wheel.name,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+            "bytes": data,
+        }
+        code, body, _ = http_get(f"{proxy['base_url']}/files/mirrorstyle/{wheel.name}")
+        assert code == 200, (
+            f"relative link against a /simple-ending upstream must serve the wheel, "
+            f"got {code} (wrong-base probes: {httpd.wrong_base_hits})"  # type: ignore[attr-defined]
+        )
+        assert body == data
+        assert httpd.wrong_base_hits == 0  # type: ignore[attr-defined]
+    finally:
+        gen.close()
+        httpd.shutdown()
+        httpd.server_close()

@@ -2681,8 +2681,16 @@ impl Proxy {
 
     /// PEP 691 file URLs may be absolute or relative; relative ones resolve
     /// against the index page URL (RFC 3986), which `Url::join` implements.
+    /// The base must be the SAME listing URL `fetch_listing` fetched —
+    /// [`simple::simple_root`] appends `/simple` only when the upstream doesn't
+    /// already end in it. A mirror base like `.../pypi/web/simple` that got
+    /// `/simple/` appended a second time resolved `../../packages/...` links
+    /// one level too deep, and every file fetch answered upstream 404.
     fn resolve_url(&self, pkg: &str, raw: &str) -> Result<reqwest::Url> {
-        let base = reqwest::Url::parse(&format!("{}/simple/{pkg}/", self.upstream))?;
+        let base = reqwest::Url::parse(&format!(
+            "{}/{pkg}/",
+            simple::simple_root(&self.upstream)
+        ))?;
         Ok(base.join(raw)?)
     }
 }
@@ -2999,6 +3007,28 @@ mod tests {
         assert_eq!(host_rel.as_str(), "https://pypi.org/files/six/six.whl");
         let page_rel = proxy.resolve_url("six", "six.whl").unwrap();
         assert_eq!(page_rel.as_str(), "https://pypi.org/simple/six/six.whl");
+    }
+
+    #[test]
+    fn simple_ending_upstream_resolves_relative_links_at_the_right_depth() {
+        // The CN mirrors (bfsu / TUNA / aliyun) and devpi name their simple root
+        // in full, and their index pages link files relatively
+        // (`../../packages/...`). The base must not gain a second `/simple/`.
+        let proxy = Proxy::new(
+            "https://mirrors.bfsu.edu.cn/pypi/web/simple/",
+            ResolvedMirror::default(),
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let deep = proxy
+            .resolve_url("six", "../../packages/b7/ce/six-1.17.0-py2.py3-none-any.whl")
+            .unwrap();
+        assert_eq!(
+            deep.as_str(),
+            "https://mirrors.bfsu.edu.cn/pypi/web/packages/b7/ce/six-1.17.0-py2.py3-none-any.whl"
+        );
     }
 
     #[test]
