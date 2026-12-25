@@ -1899,6 +1899,17 @@ pub async fn create_artifact_verified(
 /// EXDEV ("invalid cross-device link"), hardcoded so we don't pull in libc.
 const EXDEV: i32 = 18;
 
+/// Whether `e` says the filesystem refuses a hard link or rename for a reason
+/// a plain copy sidesteps: cross-device (EXDEV), or a permission denial
+/// (EPERM / EACCES). Docker Desktop's virtiofs denies link(2) and rename(2)
+/// for the non-root container user while ordinary writes succeed, so a
+/// Windows-hosted bind-mounted data dir would otherwise never commit a single
+/// artifact — every wheel dies with "Operation not permitted" after the spool
+/// already wrote its bytes.
+fn link_or_rename_denied(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(EXDEV) || e.kind() == std::io::ErrorKind::PermissionDenied
+}
+
 /// ------------------------------ DiskStorage -------------------------------
 pub struct DiskStorage {
     root: PathBuf,
@@ -2072,11 +2083,22 @@ impl DiskStorage {
 
     /// hard_link `tmp`→`dest` as an atomic create-if-absent (EEXIST → already
     /// there), then remove `tmp` regardless. `Ok(false)` means the destination
-    /// already existed.
+    /// already existed. A filesystem that denies hard links (virtiofs, or any
+    /// cross-device source) falls back to an exists-check + copy: the window
+    /// between check and copy is not atomic, but the alternative on such a
+    /// mount is never storing the artifact at all.
     async fn link_atomic(&self, tmp: &Path, dest: &Path) -> Result<bool> {
         let created = match fs::hard_link(tmp, dest).await {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) if link_or_rename_denied(&e) => match fs::metadata(dest).await {
+                Ok(_) => Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::copy(tmp, dest)
+                    .await
+                    .map(|_| true)
+                    .map_err(anyhow::Error::from),
+                Err(e) => Err(anyhow::Error::from(e)),
+            },
             Err(e) => Err(anyhow::Error::from(e)),
         };
         let _ = fs::remove_file(tmp).await;
@@ -2085,16 +2107,35 @@ impl DiskStorage {
 
     /// Crash-safe overwrite: write `bytes` to a temp sibling of `dest`, then
     /// atomically rename it into place, removing the temp on error or cancel.
+    /// On a filesystem that denies rename for the process user (virtiofs bind
+    /// mounts) the rename falls back to copy+unlink: not an atomic swap, but a
+    /// denied rename means every write fails outright — serving the bytes
+    /// beats crash-safety there. A failed copy removes the partial destination
+    /// so a truncated file is never left behind to be read as truth.
     async fn write_rename(&self, dest: &Path, bytes: &[u8], ctx: Option<&str>) -> Result<()> {
         let tmp = self.tmp_sibling(dest)?;
         let mut guard = TempFileGuard::new(&tmp);
         fs::write(&tmp, bytes).await?;
-        if let Err(e) = fs::rename(&tmp, dest).await {
-            let e = anyhow::Error::from(e);
-            return Err(match ctx {
-                Some(c) => e.context(c.to_string()),
-                None => e,
-            });
+        match fs::rename(&tmp, dest).await {
+            Ok(()) => {}
+            Err(e) if link_or_rename_denied(&e) => {
+                if let Err(copy_err) = fs::copy(&tmp, dest).await {
+                    let _ = fs::remove_file(dest).await;
+                    let e = anyhow::Error::new(copy_err);
+                    return Err(match ctx {
+                        Some(c) => e.context(c.to_string()),
+                        None => e,
+                    });
+                }
+                let _ = fs::remove_file(&tmp).await;
+            }
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                return Err(match ctx {
+                    Some(c) => e.context(c.to_string()),
+                    None => e,
+                });
+            }
         }
         guard.disarm();
         Ok(())
@@ -2266,11 +2307,12 @@ impl Storage for DiskStorage {
         self.ensure_parent(&p).await?;
         // Same atomic create-if-absent as put_if_absent. Try linking the
         // source directly (free when the spool shares a filesystem with the
-        // data dir); EXDEV falls back to a copy into a tmp sibling first.
+        // data dir); EXDEV and a permission denial (virtiofs) both fall back
+        // to a copy into a tmp sibling first.
         match fs::hard_link(path, &p).await {
             Ok(()) => return Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-            Err(e) if e.raw_os_error() == Some(EXDEV) => {}
+            Err(e) if link_or_rename_denied(&e) => {}
             Err(e) => return Err(anyhow::Error::from(e)),
         }
         let tmp = self.tmp_sibling(&p)?;
@@ -2293,12 +2335,21 @@ impl Storage for DiskStorage {
         let mut guard = TempFileGuard::new(&tmp);
         match fs::hard_link(path, &tmp).await {
             Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+            Err(e) if link_or_rename_denied(&e) => {
                 fs::copy(path, &tmp).await?;
             }
             Err(e) => return Err(anyhow::Error::from(e)),
         }
-        fs::rename(&tmp, &p).await?;
+        // A denied rename (virtiofs bind mount, cross-device spool) falls back
+        // to copy+unlink — see write_rename for why that trade is taken.
+        match fs::rename(&tmp, &p).await {
+            Ok(()) => {}
+            Err(e) if link_or_rename_denied(&e) => {
+                fs::copy(&tmp, &p).await?;
+                let _ = fs::remove_file(&tmp).await;
+            }
+            Err(e) => return Err(anyhow::Error::from(e)),
+        }
         guard.disarm();
         Ok(())
     }
