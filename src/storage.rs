@@ -2178,26 +2178,17 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
-/// A copy that never touches the destination's permission bits. `fs::copy`
-/// replicates the source's mode with chmod(2) — on a Windows-hosted bind
-/// mount (virtiofs/gRPC-FUSE) chmod is rejected with EPERM for every mode, so
-/// the artifact commit failed after the bytes had already been read. A plain
-/// read/write loop lands the bytes and leaves the destination at its creation
-/// mode; copy_file_range/sendfile are bypassed for the same reason (neither
-/// crosses these mounts uniformly).
+/// A copy that never touches the destination's permission bits. The path-level
+/// copies (`std::fs::copy`, `tokio::fs::copy`, `fs_extra`) all replicate the
+/// source's mode with chmod(2) — on a Windows-hosted bind mount
+/// (virtiofs/gRPC-FUSE) chmod is rejected with EPERM for every mode, so the
+/// artifact commit failed after the bytes had already been written. Copying
+/// between open handles with `tokio::io::copy` moves bytes only and leaves the
+/// destination at its creation mode.
 async fn copy_bytes(src: &Path, dest: &Path) -> Result<()> {
-    use tokio::io::AsyncWriteExt as _;
     let mut from = fs::File::open(src).await?;
     let mut to = fs::File::create(dest).await?;
-    let mut buf = vec![0u8; 128 * 1024];
-    loop {
-        let n = from.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        to.write_all(&buf[..n]).await?;
-    }
-    to.flush().await?;
+    tokio::io::copy(&mut from, &mut to).await?;
     Ok(())
 }
 
