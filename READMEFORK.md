@@ -22,7 +22,9 @@
 
 **修改**：`src/storage.rs` 新增 `link_or_rename_denied()`（EXDEV / EPERM / EACCES），`write_rename`、`link_atomic`、`put_file`、`put_file_if_absent` 在被拒时回退为 copy+unlink。
 
-**代价**：复制回退非原子（违背上游的 crash-safe 约定），仅在 rename/link 被文件系统拒绝时才触发。`user: "0:0"` 或 named volume 仍是更稳的方案。
+**后续（第二层根因）**：修复上面一层后实测仍 503，strace 定位到真正的元凶是 `fchmod(2)` —— Windows 宿主 bind mount（virtiofs/gRPC-FUSE）上 chmod 任何模式都返回 EPERM，而回退路径用的 `std::fs::copy` 会把源文件的权限位复制到目标（内部调 chmod），于是字节写完后必然在权限复制这一步失败。**修改**：新增 `copy_bytes()`（纯 read/write 循环，不动权限位，目标保持创建时的默认 mode），替换全部回退路径中的 `fs::copy`。
+
+**代价**：复制回退非原子（违背上游的 crash-safe 约定），仅在 rename/link 被文件系统拒绝时才触发；文件 mode 不再与 spool 源一致（同一 umask 下通常无差别）。`user: "0:0"` 或 named volume 仍是更稳的方案。
 
 ## Docker Compose 示例
 

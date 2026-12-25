@@ -2093,10 +2093,9 @@ impl DiskStorage {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) if link_or_rename_denied(&e) => match fs::metadata(dest).await {
                 Ok(_) => Ok(false),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::copy(tmp, dest)
-                    .await
-                    .map(|_| true)
-                    .map_err(anyhow::Error::from),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    copy_bytes(tmp, dest).await.map(|_| true)
+                }
                 Err(e) => Err(anyhow::Error::from(e)),
             },
             Err(e) => Err(anyhow::Error::from(e)),
@@ -2119,7 +2118,7 @@ impl DiskStorage {
         match fs::rename(&tmp, dest).await {
             Ok(()) => {}
             Err(e) if link_or_rename_denied(&e) => {
-                if let Err(copy_err) = fs::copy(&tmp, dest).await {
+                if let Err(copy_err) = copy_bytes(&tmp, dest).await {
                     let _ = fs::remove_file(dest).await;
                     let e = anyhow::Error::new(copy_err);
                     return Err(match ctx {
@@ -2177,6 +2176,29 @@ impl Drop for TempFileGuard<'_> {
             let _ = std::fs::remove_file(self.path);
         }
     }
+}
+
+/// A copy that never touches the destination's permission bits. `fs::copy`
+/// replicates the source's mode with chmod(2) — on a Windows-hosted bind
+/// mount (virtiofs/gRPC-FUSE) chmod is rejected with EPERM for every mode, so
+/// the artifact commit failed after the bytes had already been read. A plain
+/// read/write loop lands the bytes and leaves the destination at its creation
+/// mode; copy_file_range/sendfile are bypassed for the same reason (neither
+/// crosses these mounts uniformly).
+async fn copy_bytes(src: &Path, dest: &Path) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut from = fs::File::open(src).await?;
+    let mut to = fs::File::create(dest).await?;
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        to.write_all(&buf[..n]).await?;
+    }
+    to.flush().await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -2317,7 +2339,7 @@ impl Storage for DiskStorage {
         }
         let tmp = self.tmp_sibling(&p)?;
         let mut guard = TempFileGuard::new(&tmp);
-        fs::copy(path, &tmp).await?;
+        copy_bytes(path, &tmp).await?;
         let created = self.link_atomic(&tmp, &p).await;
         guard.disarm();
         created
@@ -2336,7 +2358,7 @@ impl Storage for DiskStorage {
         match fs::hard_link(path, &tmp).await {
             Ok(()) => {}
             Err(e) if link_or_rename_denied(&e) => {
-                fs::copy(path, &tmp).await?;
+                copy_bytes(path, &tmp).await?;
             }
             Err(e) => return Err(anyhow::Error::from(e)),
         }
@@ -2345,7 +2367,7 @@ impl Storage for DiskStorage {
         match fs::rename(&tmp, &p).await {
             Ok(()) => {}
             Err(e) if link_or_rename_denied(&e) => {
-                fs::copy(&tmp, &p).await?;
+                copy_bytes(&tmp, &p).await?;
                 let _ = fs::remove_file(&tmp).await;
             }
             Err(e) => return Err(anyhow::Error::from(e)),
