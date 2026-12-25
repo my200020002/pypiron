@@ -2687,10 +2687,7 @@ impl Proxy {
     /// `/simple/` appended a second time resolved `../../packages/...` links
     /// one level too deep, and every file fetch answered upstream 404.
     fn resolve_url(&self, pkg: &str, raw: &str) -> Result<reqwest::Url> {
-        let base = reqwest::Url::parse(&format!(
-            "{}/{pkg}/",
-            simple::simple_root(&self.upstream)
-        ))?;
+        let base = reqwest::Url::parse(&format!("{}/{pkg}/", simple::simple_root(&self.upstream)))?;
         Ok(base.join(raw)?)
     }
 }
@@ -3023,7 +3020,10 @@ mod tests {
         )
         .unwrap();
         let deep = proxy
-            .resolve_url("six", "../../packages/b7/ce/six-1.17.0-py2.py3-none-any.whl")
+            .resolve_url(
+                "six",
+                "../../packages/b7/ce/six-1.17.0-py2.py3-none-any.whl",
+            )
             .unwrap();
         assert_eq!(
             deep.as_str(),
