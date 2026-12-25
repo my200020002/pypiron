@@ -2120,10 +2120,9 @@ impl DiskStorage {
             Err(e) if link_or_rename_denied(&e) => {
                 if let Err(copy_err) = copy_bytes(&tmp, dest).await {
                     let _ = fs::remove_file(dest).await;
-                    let e = anyhow::Error::new(copy_err);
                     return Err(match ctx {
-                        Some(c) => e.context(c.to_string()),
-                        None => e,
+                        Some(c) => copy_err.context(c.to_string()),
+                        None => copy_err,
                     });
                 }
                 let _ = fs::remove_file(&tmp).await;
